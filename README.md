@@ -25,3 +25,7 @@ Sign in with `ant auth login` (ant CLI: https://platform.claude.com/docs/en/cli-
 `./e2e.py` (Python 3) runs the program against a fake Claude server, for free.
 
 Experimental, and only tested on an Apple silicon Mac. It needs `curl` and `/bin/bash`. Use it on projects that are saved in git.
+
+## License
+
+[MIT](LICENSE)
