@@ -1,0 +1,201 @@
+/// The Claude API: build a request, stream the reply. The connection itself is the system `curl`,
+/// so TLS and certificate checks are the operating system's, and the key never appears in `ps`.
+namespace vein
+
+/// The reply ended early because the user pressed Ctrl-C.
+pub struct Interrupted {}
+
+/// The request failed; `retry` says whether trying again can help.
+pub struct ApiError { message: str, retry: bool }
+
+/// One content block. `body` is its text, its thinking, or the raw JSON input of a tool call.
+/// `sig` signs a thinking block, which goes back to the model unchanged.
+pub struct Block { kind: str, id: str, name: str, body: str, sig: str = "" }
+
+pub struct Reply {
+    blocks: Vec<Block>,
+    stop: str = "",
+    error: str = "",
+    input: u64 = 0,
+    cached: u64 = 0,
+    written: u64 = 0,
+    output: u64 = 0,
+}
+
+/// What to show for one event: `text` is the answer, `note` is progress.
+pub struct Shown { text: str = "", note: str = "" }
+
+/// Model output, minus the control characters that could repaint the terminal.
+pub fn clean(text: str) -> str {
+    let s: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0
+    while i < s.len {
+        let b = s[i]
+        if b == 0xC2 && i + 1 < s.len && s[i + 1] < 0xA0 {
+            i += 2
+            continue
+        }
+        if (b >= 32 && b != 127) || b == 10 || b == 9 { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Apply one stream event to `r`.
+pub fn on_event(mut r: Reply, data: str) -> Shown fails { std.json.Bad } {
+    let ev = std.json.Cursor.new(data)
+    let kind = ev.field("type")?.as_str()?
+    let shown = Shown {}
+    if kind == "message_start" {
+        let u = ev.field("message")?.field("usage")?
+        r.input = u.u64_or("input_tokens", 0)?
+        r.cached = u.u64_or("cache_read_input_tokens", 0)?
+        r.written = u.u64_or("cache_creation_input_tokens", 0)?
+    } else if kind == "content_block_start" {
+        let b = ev.field("content_block")?
+        r.blocks.push(Block { kind: b.field("type")?.as_str()?, id: b.str_or("id", b.str_or("data", "")?)?, name: b.str_or("name", "")?, body: "" })
+    } else if kind == "content_block_delta" && !r.blocks.is_empty() {
+        let d = ev.field("delta")?
+        let last = r.blocks.len() - 1
+        if d.opt_str("text")? is .Some(t) {
+            shown.text = clean(t)
+            r.blocks[last].body.push(t)
+        }
+        if d.opt_str("partial_json")? is .Some(j) { r.blocks[last].body.push(j) }
+        if d.opt_str("thinking")? is .Some(t) { r.blocks[last].body.push(t) }
+        if d.opt_str("signature")? is .Some(g) { r.blocks[last].sig.push(g) }
+    } else if kind == "content_block_stop" && !r.blocks.is_empty() {
+        let last = r.blocks.len() - 1
+        if r.blocks[last].kind == "text" { shown.text = "\n" }
+        if r.blocks[last].kind == "thinking" { shown.note = clean(r.blocks[last].body) }
+    } else if kind == "message_delta" {
+        r.stop = ev.field("delta")?.str_or("stop_reason", "")?
+        if ev.opt_field("usage")? is .Some(u) { r.output = u.u64_or("output_tokens", 0)? }
+    } else if kind == "error" {
+        r.error = ev.field("error")?.str_or("message", "the stream failed")?
+    }
+    shown
+}
+
+pub fn assistant_json(blocks: Vec<Block>) -> str {
+    let parts: Vec<str> = []
+    for b in blocks {
+        parts.push(match b.kind {
+            "tool_use" => "{\"type\":\"tool_use\",\"id\":${std.json.encode(b.id)},\"name\":${std.json.encode(b.name)},\"input\":${if b.body.is_empty() { "{}" } else { b.body }}}"
+            "thinking" => "{\"type\":\"thinking\",\"thinking\":${std.json.encode(b.body)},\"signature\":${std.json.encode(b.sig)}}"
+            "redacted_thinking" => "{\"type\":\"redacted_thinking\",\"data\":${std.json.encode(b.id)}}"
+            _ => "{\"type\":\"text\",\"text\":${std.json.encode(b.body)}}"
+        })
+    }
+    "{\"role\":\"assistant\",\"content\":[${std.text.join(parts, ",")}]}"
+}
+
+pub fn user_json(text: str) -> str {
+    "{\"role\":\"user\",\"content\":${std.json.encode(text)}}"
+}
+
+/// A double-quoted value in a curl config file.
+pub fn curl_quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// Plain http would show the key to the network, so it is only for a server on this machine.
+pub fn url_ok(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+/// The sign-in header: an API key, or a short-lived token from Anthropic's `ant` tool.
+pub fn auth_header() -> str needs { std.sys.Env, std.sys.Process } fails { ApiError } {
+    if std.sys.Env.var("ANTHROPIC_API_KEY") is .Some(k) {
+        if !k.trim().is_empty() { return "x-api-key: ${k.trim()}" }
+    }
+    let cmd = std.sys.command("ant")
+    for a in ["auth", "print-credentials", "--access-token"] { std.sys.arg(mut cmd, a) }
+    let token = try { std.sys.Process.run(cmd)?.stdout.trim() } catch { _ => "" }
+    if token.is_empty() { fail ApiError { message: "not signed in. Run `ant auth login`, or set ANTHROPIC_API_KEY.", retry: false } }
+    "authorization: Bearer $token"
+}
+
+pub enum Step { Data, End, Stopped }
+
+/// Wait for more output from `c`, for the end of it, or for Ctrl-C.
+pub fn step(mut c: std.sys.IoChild, stop: std.sys.SignalWatcher, mut into: std.bytes.Bytes) -> Step needs { std.sys.Signals } fails { std.sys.IoError } {
+    while true {
+        if std.sys.Signals.try_recv(stop)? is .Some(_) { return .Stopped }
+        match (try c.read_stdout_within(mut into, 100_000_000)) {
+            .Ok(n) => return if n == 0 { Step.End } else { Step.Data }
+            .Err(e) => if !(e.kind is .TimedOut) { fail e }
+        }
+    }
+    .End
+}
+
+/// Send one request and stream the reply to the screen.
+pub fn ask(url: str, auth: str, body: str, stop: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { ApiError, Interrupted, std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    // -q comes first: it keeps the user's own ~/.curlrc out of this.
+    for a in ["-q", "-sSN", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "300", "-w", "\nvein-status %{http_code}\n", "-K", "-"] { std.sys.arg(mut cmd, a) }
+    let config = "url = ${curl_quote("$url/v1/messages")}\n"
+    for h in ["content-type: application/json", "anthropic-version: 2023-06-01", "anthropic-beta: thinking-display-updates-2026-08-18", auth.clone()] {
+        config.push("header = ${curl_quote(h)}\n")
+    }
+    config.push("data-binary = ${curl_quote(body)}\n")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let sent = try child.write_all(config)
+    child.close_stdin()
+    if sent is .Err(_) {
+        std.sys.IoChild.abort(move child)
+        fail ApiError { message: "could not start curl", retry: false }
+    }
+    let r = Reply { blocks: [] }
+    let status = ""
+    let other = ""
+    let buf = std.bytes.Bytes.new()
+    let done: Option<bool> = try read_reply(mut child, stop, mut buf, mut r, mut status, mut other)
+    if done != .Some(true) {
+        std.sys.IoChild.abort(move child)
+        if done is .Some(_) { fail Interrupted {} }
+        fail ApiError { message: "the reply could not be read", retry: r.blocks.is_empty() }
+    }
+    let end = std.sys.IoChild.close(move child)?
+    if status != "200" {
+        let detail = try { std.json.Cursor.new(other).field("error")?.field("message")?.as_str()? } catch { _ => end.stderr.trim() }
+        let busy = status == "000" || status == "429" || status.starts_with("5")
+        fail ApiError { message: "Claude API ${if status == "000" { "unreachable" } else { status }}: ${clean(detail)}", retry: busy }
+    }
+    if !r.error.is_empty() { fail ApiError { message: clean(r.error), retry: r.blocks.is_empty() } }
+    if r.stop.is_empty() { fail ApiError { message: "the reply was cut off", retry: r.blocks.is_empty() } }
+    r
+}
+
+/// Read server-sent events until curl is done. False means Ctrl-C.
+fn read_reply(mut child: std.sys.IoChild, stop: std.sys.SignalWatcher, mut buf: std.bytes.Bytes, mut r: Reply, mut status: str, mut other: str) -> bool needs { std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    while true {
+        match step(mut child, stop, mut buf)? {
+            .Stopped => return false
+            .End => return true
+            .Data => {}
+        }
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < buf.len() {
+            if buf.byte(i) == 10 {
+                let line = buf.to_str_range(from, i) ?? ""
+                if line.starts_with("data:") {
+                    let shown = on_event(mut r, line[5..].trim())?
+                    if !shown.text.is_empty() { std.sys.Stdio.write_out(shown.text)? }
+                    if !shown.note.is_empty() { note(shown.note) }
+                } else if line.starts_with("vein-status ") {
+                    status = line[12..].trim()
+                } else if !line.starts_with("event:") {
+                    other.push(line)
+                }
+                from = i + 1
+            }
+            i += 1
+        }
+        buf.consume(from)
+    }
+    true
+}

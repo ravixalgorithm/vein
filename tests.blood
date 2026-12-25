@@ -1,0 +1,82 @@
+namespace vein
+
+test "a reply is rebuilt exactly and its text cannot repaint the terminal" {
+    let r = Reply { blocks: [] }
+    let _ = on_event(mut r, r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":40}}}"#)?
+    let _ = on_event(mut r, r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#)?
+    let _ = on_event(mut r, r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"s1"}}"#)?
+    let _ = on_event(mut r, r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#)?
+    assert on_event(mut r, r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hé\u001b[2Jy"}}"#)?.text == "hé[2Jy"
+    let _ = on_event(mut r, r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}"#)?
+    let _ = on_event(mut r, r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#)?
+    let _ = on_event(mut r, r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}"#)?
+    let _ = on_event(mut r, r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#)?
+    assert r.stop == "tool_use"
+    assert r.cached == 40
+    assert r.output == 9
+    assert assistant_json(r.blocks) == r#"{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s1"},{"type":"text","text":"hé\u001b[2Jy"},{"type":"tool_use","id":"t1","name":"read","input":{"path":"a"}}]}"#
+}
+
+test "the key only travels over https or to this machine" {
+    assert url_ok("https://api.anthropic.com")
+    assert url_ok("http://127.0.0.1:8080")
+    assert !url_ok("http://api.anthropic.com")
+    assert !url_ok("http://localhost.evil.com")
+    assert curl_quote(r#"a"\b"#) == r#""a\"\\b""#
+}
+
+test "an edit needs exactly one match" {
+    provide { std.sys.MemFs } {
+        save("f", "one two two")?
+        edit_file(EditInput { path: "f", old_text: "one", new_text: "1" })?
+        assert std.sys.Fs.read_text("f")? == "1 two two"
+        let twice: Option<()> = try edit_file(EditInput { path: "f", old_text: "two", new_text: "2" })
+        assert twice.is_none()
+        let empty: Option<()> = try edit_file(EditInput { path: "f", old_text: "", new_text: "2" })
+        assert empty.is_none()
+    }
+}
+
+test "read shows the lines asked for" {
+    assert number_lines("a\nb\nc", 1, 2000) == "1\ta\n2\tb\n3\tc\n"
+    assert number_lines("a\nb\nc", 2, 1) == "2\tb\n(more lines follow; pass offset 3)\n"
+}
+
+fn typed(keys: str) -> Line {
+    let l = Line { at: 2 }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(keys)
+    let _ = feed(mut l, mut buf, ["first", "second"])
+    l
+}
+
+test "the line editor" {
+    assert typed("helo\x1b[Dl").text == "hello"
+    assert typed("né\x7fo").text == "no"
+    assert typed("one two\x17x").text == "onex"
+    assert typed("\x1b[A\x1b[A").text == "first"
+    assert typed("draft\x1b[A\x1b[B").text == "draft"
+    assert typed("\x1b[200~a\rb\x1b[201~").text == "a\nb"
+    assert typed("abc\x01\x1b[3~").text == "bc"
+}
+
+test "long lines wrap where the terminal wraps them" {
+    let end = layout("12345678", 10)
+    assert end.row == 1
+    assert end.col == 0
+    assert layout("a\nbc", 80).col == 4
+}
+
+test "options" {
+    let o = parse_args(["-c", "--model", "m", "fix", "it"])?
+    assert o.resume
+    assert o.model == "m"
+    assert o.prompt == "fix it"
+    let bad: Option<Options> = try parse_args(["--nope"])
+    assert bad.is_none()
+}
+
+test "cost" {
+    let r = Reply { blocks: [], input: 1_000_000, output: 1_000_000, cached: 1_000_000, written: 1_000_000 }
+    assert dollars(price("claude-opus-5-6", r)) == "$29.20"
+}

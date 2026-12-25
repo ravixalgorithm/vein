@@ -1,0 +1,200 @@
+/// A small line editor: arrow keys, history and multi-line paste, drawn in the normal scrollback.
+namespace vein
+
+/// The line being typed. `caret` is a byte offset on a character boundary.
+pub struct Line { text: str = "", caret: u64 = 0, pasting: bool = false, at: u64 = 0, draft: str = "" }
+
+pub enum Key { More, Enter, Quit }
+
+pub struct Pos { row: u64, col: u64 }
+
+fn is_wide(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0x1F300 && c <= 0x1FAFF)
+}
+
+/// Where the cursor lands after printing `s` behind a two-column prompt.
+/// ponytail: widths are by range, so joined emoji can be off by a column; use a width table if it matters.
+pub fn layout(s: str, cols: u64) -> Pos {
+    let row: u64 = 0
+    let col: u64 = 2
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 10 {
+            row += 1
+            col = 2
+            continue
+        }
+        let w: u64 = if c == 9 { 4 } else if c == 0x200D || c == 0xFE0F { 0 } else if is_wide(c) { 2 } else { 1 }
+        if col + w > cols {
+            row += 1
+            col = 0
+        }
+        col += w
+    }
+    if col >= cols {
+        row += 1
+        col = 0
+    }
+    Pos { row, col }
+}
+
+fn insert(mut l: Line, s: str) {
+    l.text = "${l.text[0..l.caret]}$s${l.text[l.caret..]}"
+    l.caret += s.len()
+}
+
+fn left(l: Line) -> u64 {
+    if l.caret == 0 { 0 } else { l.text.floor_char_boundary(l.caret - 1) }
+}
+
+fn right(l: Line) -> u64 {
+    let i = l.caret
+    if i >= l.text.len() { return i }
+    i += 1
+    while l.text.floor_char_boundary(i) != i { i += 1 }
+    i
+}
+
+/// Delete from `from` to `to` and leave the caret at `from`.
+fn cut(mut l: Line, from: u64, to: u64) {
+    l.text = "${l.text[0..from]}${l.text[to..]}"
+    l.caret = from
+}
+
+fn recall(mut l: Line, history: Vec<str>, up: bool) {
+    if (up && l.at == 0) || (!up && l.at >= history.len()) { return }
+    if l.at == history.len() { l.draft = l.text.clone() }
+    l.at = if up { l.at - 1 } else { l.at + 1 }
+    l.text = if l.at == history.len() { l.draft.clone() } else { history[l.at].clone() }
+    l.caret = l.text.len()
+}
+
+/// Apply typed bytes to `l`, leaving an unfinished escape sequence or character in `buf`.
+pub fn feed(mut l: Line, mut buf: std.bytes.Bytes, history: Vec<str>) -> Key {
+    while buf.len() > 0 {
+        let b = buf.byte(0)
+        if b == 27 {
+            if buf.len() == 1 {
+                buf.consume(1)
+                return .More
+            }
+            if buf.byte(1) != 91 {
+                if buf.byte(1) == 13 { insert(mut l, "\n") }
+                buf.consume(2)
+                continue
+            }
+            let end: u64 = 2
+            while end < buf.len() && (buf.byte(end) < 64 || buf.byte(end) > 126) { end += 1 }
+            if end == buf.len() { return .More }
+            let seq = buf.to_str_range(2, end + 1) ?? ""
+            buf.consume(end + 1)
+            match seq {
+                "200~" => l.pasting = true
+                "201~" => l.pasting = false
+                "A" => recall(mut l, history, true)
+                "B" => recall(mut l, history, false)
+                "C" => l.caret = right(l)
+                "D" => l.caret = left(l)
+                "H" => l.caret = 0
+                "F" => l.caret = l.text.len()
+                "3~" => {
+                    let to = right(l)
+                    let from = l.caret
+                    cut(mut l, from, to)
+                }
+                _ => {}
+            }
+            continue
+        }
+        if b >= 32 && b != 127 {
+            let end: u64 = 0
+            while end < buf.len() && buf.byte(end) >= 32 && buf.byte(end) != 127 { end += 1 }
+            // A character split across two reads waits for its last bytes.
+            let whole = end
+            while whole > 0 && (try buf.to_str_range(0, whole)) is .Err(_) && end - whole < 4 { whole -= 1 }
+            if whole == 0 && end >= 4 { whole = end }
+            if whole == 0 { return .More }
+            insert(mut l, clean(buf.to_str_range(0, whole) ?? ""))
+            buf.consume(whole)
+            continue
+        }
+        buf.consume(1)
+        if l.pasting {
+            if b == 13 || b == 10 { insert(mut l, "\n") }
+            if b == 9 { insert(mut l, "\t") }
+            continue
+        }
+        let caret = l.caret
+        match b {
+            13 => return .Enter
+            10 => insert(mut l, "\n")
+            1 => l.caret = 0
+            5 => l.caret = l.text.len()
+            21 => cut(mut l, 0, caret)
+            3 => {
+                if l.text.is_empty() { return .Quit }
+                l = Line { at: history.len() }
+            }
+            4 => if l.text.is_empty() { return .Quit }
+            8 | 127 => {
+                let from = left(l)
+                cut(mut l, from, caret)
+            }
+            23 => {
+                let from = l.text[0..caret].trim_end().rfind(" ") ?? 0
+                cut(mut l, from, caret)
+            }
+            _ => {}
+        }
+    }
+    .More
+}
+
+fn columns(fd: std.os.Fd) -> u64 needs { std.sys.Tty } {
+    let cols = try { std.sys.Tty.winsize(fd)?.cols.to_u64() } catch { _ => 80 }
+    if cols < 10 { 80 } else { cols }
+}
+
+/// Let the user type one message. None means they want to leave.
+pub fn read_message(history: Vec<str>) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let mode = std.sys.Tty.raw_mode(fd)?
+    defer { let _ = try std.sys.Tty.restore(fd, mode) }
+    std.sys.Stdio.write_out("\x1b[?2004h")?
+    defer { let _ = try std.sys.Stdio.write_out("\x1b[?2004l") }
+    let l = Line { at: history.len() }
+    let buf = std.bytes.Bytes.new()
+    let row: u64 = 0
+    while true {
+        let cols = columns(fd)
+        let end = layout(l.text, cols)
+        let at = layout(l.text[0..l.caret], cols)
+        let out = if row > 0 { "\x1b[${row}A\r\x1b[J" } else { "\r\x1b[J" }
+        out.push("\x1b[1m›\x1b[0m ")
+        out.push(l.text.replace("\t", "    ").replace("\n", "\r\n  "))
+        if end.col == 0 { out.push("\r\n") }
+        if end.row > at.row { out.push("\x1b[${end.row - at.row}A") }
+        out.push(if at.col > 0 { "\r\x1b[${at.col}C" } else { "\r" })
+        std.sys.Stdio.write_out(out)?
+        row = at.row
+        let got = std.sys.Stdio.read_in(mut buf)?
+        let key = if got == 0 { Key.Quit } else { feed(mut l, mut buf, history) }
+        if key is .More { continue }
+        if end.row > row { std.sys.Stdio.write_out("\x1b[${end.row - row}B")? }
+        std.sys.Stdio.write_out("\r\n")?
+        return if key is .Quit { .None } else { .Some(l.text) }
+    }
+    .None
+}
+
+/// Wait for one key press.
+pub fn read_key() -> u8 needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let mode = std.sys.Tty.raw_mode(fd)?
+    defer { let _ = try std.sys.Tty.restore(fd, mode) }
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut buf)? == 0 { return 3 }
+    buf.byte(0)
+}

@@ -1,0 +1,146 @@
+/// The four tools the model can call, as in Pi: read, write, edit, bash.
+namespace vein
+
+const MAX_OUTPUT: u64 = 30_000
+const BASH_LIMIT_NS: u64 = 120_000_000_000
+
+pub const TOOLS: str = r#"[{"name":"read","description":"Read a text file. Lines come back numbered. For long files pass offset (first line, from 1) and limit (number of lines).","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},{"name":"write","description":"Create a file, or replace all of it. Prefer edit for changing part of a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},{"name":"edit","description":"Replace old_text, which must occur exactly once in the file, with new_text.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}},{"name":"bash","description":"Run a bash command in the working directory and return its output. It has no keyboard input and is stopped after 120 seconds. Use it to list, search (rg, grep, find), build and test.","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}]"#
+
+@derive(std.Json)
+pub struct ReadInput { path: str, offset: Option<u64> = .None, limit: Option<u64> = .None }
+
+@derive(std.Json)
+pub struct WriteInput { path: str, content: str }
+
+@derive(std.Json)
+pub struct EditInput { path: str, old_text: str, new_text: str }
+
+@derive(std.Json)
+pub struct BashInput { command: str }
+
+pub enum Call { Read { input: ReadInput }, Write { input: WriteInput }, Edit { input: EditInput }, Bash { input: BashInput } }
+
+pub struct ToolOutput { text: str, failed: bool }
+
+pub struct ToolError { message: str }
+
+pub fn parse_call(name: str, body: str) -> Call fails { std.json.Bad, ToolError } {
+    match name {
+        "read" => Call.Read { input: std.json.decode<ReadInput>(body)? }
+        "write" => Call.Write { input: std.json.decode<WriteInput>(body)? }
+        "edit" => Call.Edit { input: std.json.decode<EditInput>(body)? }
+        "bash" => Call.Bash { input: std.json.decode<BashInput>(body)? }
+        _ => fail ToolError { message: "unknown tool" }
+    }
+}
+
+pub fn number_lines(text: str, first: u64, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 4)
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        if n < first { continue }
+        if n - first >= count || out.len() > MAX_OUTPUT * 2 {
+            out.push_str("(more lines follow; pass offset $n)\n")
+            break
+        }
+        out.push_u64(n)
+        out.push_str("\t")
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Keep the end of long output: that is where errors and test results are.
+pub fn clip_tail(move s: str) -> str {
+    if s.len() <= MAX_OUTPUT { return s }
+    let cut = s.floor_char_boundary(s.len() - MAX_OUTPUT)
+    "(only the end is shown)\n${s[cut..]}"
+}
+
+/// Save text without losing a file's permissions or turning a symlink into a plain file.
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        let bytes = std.bytes.Bytes.with_capacity(text.len())
+        bytes.push_str(text)
+        std.sys.Fs.write(std.sys.Fs.resolve(path)?, std.bytes.Bytes.into_vec(move bytes))?
+        return
+    }
+    let at = path.rfind("/") ?? 0
+    if at > 0 { std.sys.Fs.make_dir_all(path[0..at].clone())? }
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+pub fn edit_file(e: EditInput) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ToolError } {
+    if e.old_text.is_empty() { fail ToolError { message: "old_text is empty" } }
+    let parts = std.sys.Fs.read_text(e.path)?.split(e.old_text)
+    if parts.len() != 2 { fail ToolError { message: "old_text occurs ${parts.len() - 1} times, but must occur exactly once" } }
+    save(e.path, "${parts[0]}${e.new_text}${parts[1]}")?
+}
+
+/// Run a command. Ctrl-C or the time limit stops it and everything it started.
+pub fn run_bash(command: str, stop: std.sys.SignalWatcher) -> ToolOutput needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError, Interrupted } {
+    let cmd = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    opts.stderr = std.sys.Stream.MergeStdout
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, opts)?
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let next = try step(mut child, stop, mut buf)
+        if next is .Ok(.End) { break }
+        if next is .Ok(.Data) && std.sys.Clock.now() - started < BASH_LIMIT_NS {
+            if buf.len() > 1_000_000 { buf.consume(buf.len() - MAX_OUTPUT * 2) }
+            continue
+        }
+        std.sys.IoChild.abort(move child)
+        if next is .Ok(.Stopped) { fail Interrupted {} }
+        return ToolOutput { text: "${clip_tail(std.bytes.Bytes.into_str_lossy(move buf))}\n(stopped after 120 seconds)", failed: true }
+    }
+    let status = std.sys.IoChild.close_exit(move child)?
+    let text = clip_tail(std.bytes.Bytes.into_str_lossy(move buf))
+    match status {
+        .Code(c) => {
+            if c != 0 { return ToolOutput { text: "$text\n(exit code $c)", failed: true } }
+        }
+        _ => return ToolOutput { text: "$text\n(killed by a signal)", failed: true }
+    }
+    ToolOutput { text: if text.is_empty() { "(no output)" } else { text }, failed: false }
+}
+
+/// Run one call. A failure becomes text for the model, never a crash.
+pub fn run_call(call: Call, stop: std.sys.SignalWatcher) -> ToolOutput needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Interrupted } {
+    try {
+        match call {
+            .Read { input } => ToolOutput { text: number_lines(std.sys.Fs.read_text(input.path)?, input.offset ?? 1, input.limit ?? 2000), failed: false }
+            .Write { input } => {
+                save(input.path, input.content)?
+                ToolOutput { text: "saved", failed: false }
+            }
+            .Edit { input } => {
+                edit_file(input)?
+                ToolOutput { text: "edited", failed: false }
+            }
+            .Bash { input } => run_bash(input.command, stop)?
+        }
+    } catch {
+        Interrupted {} => fail Interrupted {}
+        std.sys.IoError { kind, path } => ToolOutput { text: "error: ${io_reason(kind)}: $path", failed: true }
+        std.Malformed { .. } => ToolOutput { text: "error: not a UTF-8 text file", failed: true }
+        ToolError { message } => ToolOutput { text: "error: $message", failed: true }
+    }
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file"
+        .Denied => "permission denied"
+        .IsDir => "is a directory"
+        .NotDir => "not a directory"
+        _ => "cannot access"
+    }
+}
